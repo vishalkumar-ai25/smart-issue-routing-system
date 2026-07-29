@@ -47,12 +47,14 @@ async function runAIPipelineTests() {
       store_id: store.id,
     });
 
+    const score = result.routingScore ? (result.routingScore * 100).toFixed(1) : 'N/A';
+
     console.log(`\n  📊 PIPELINE RESULTS:`);
     console.log(`     Category:        ${result.classification.category} (${result.classification.subcategory})`);
     console.log(`     Priority:        ${result.classification.priority}`);
     console.log(`     SLA Deadline:    ${result.ticket.sla_deadline.toISOString()}`);
-    console.log(`     Assigned To:     ${result.assignedProvider} (Score: ${(result.routingScore * 100).toFixed(1)}/100)`);
-    console.log(`     Reasoning:       ${result.reasoning}\n`);
+    console.log(`     Assigned To:     ${result.assignedProvider || 'Unassigned'} (Score: ${score}/100)`);
+    console.log(`     Reasoning:       ${result.reasoning || 'N/A'}\n`);
   }
 
   // Test Escalation Monitor Scan
