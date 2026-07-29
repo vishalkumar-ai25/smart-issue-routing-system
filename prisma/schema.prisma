@@ -1,0 +1,235 @@
+// Smart Issue Routing System - Database Schema
+// This schema defines the complete data model for the field service platform.
+// 
+// KEY ENTITIES:
+// - User: All system users with role-based access (ADMIN, MODERATOR, STORE_REGISTER, SERVICE_PROVIDER_USER)
+// - Store: Physical retail locations that report maintenance issues
+// - ServiceProvider: Companies/technicians that resolve issues
+// - Ticket: Maintenance issue reports with AI classification
+// - TicketAssignment: Tracks assignment proposals, acceptances, and rejections
+// - Escalation: SLA breach records and supervisor notifications
+// - Remark: Comments and status updates on tickets
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// ENUMS - Define all possible status values
+// ============================================
+
+enum UserRole {
+  ADMIN
+  MODERATOR
+  STORE_REGISTER
+  SERVICE_PROVIDER_USER
+}
+
+enum UserRegistrationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum StoreStatus {
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+enum ServiceProviderStatus {
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+enum TicketStatus {
+  OPEN
+  ASSIGNED
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+  ESCALATED
+}
+
+enum TicketPriority {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+}
+
+enum AssignmentStatus {
+  PROPOSED
+  ACCEPTED
+  REJECTED
+  COMPLETED
+}
+
+enum EscalationType {
+  SLA_BREACH
+  PROVIDER_REJECTION
+  NO_RESPONSE
+  QUALITY_ISSUE
+}
+
+// ============================================
+// MODELS - Core database tables
+// ============================================
+
+model User {
+  id                     String                 @id @default(cuid())
+  username               String                 @unique
+  email                  String                 @unique
+  password_hash          String
+  phone_number           String?
+  role                   UserRole
+  is_active              Boolean                @default(true)
+  created_at             DateTime               @default(now())
+  updated_at             DateTime               @updatedAt
+  registration_status    UserRegistrationStatus  @default(PENDING)
+  associated_provider_id String?
+  associated_store_id    String?
+
+  // Relations
+  escalated_tickets      Escalation[]           @relation("EscalatedTo")
+  remarks                Remark[]
+  approved_providers     ServiceProvider[]      @relation("ServiceProviderApprover")
+  moderated_stores       Store[]                @relation("StoreModerator")
+  reported_tickets       Ticket[]               @relation("TicketReporter")
+  service_provider       ServiceProvider?       @relation("ServiceProviderUser", fields: [associated_provider_id], references: [id])
+  store                  Store?                 @relation("StoreRegister", fields: [associated_store_id], references: [id])
+
+  @@map("users")
+}
+
+model Store {
+  id                   String      @id @default(cuid())
+  name                 String
+  store_id             String      @unique
+  address              String
+  city                 String
+  state                String
+  zip_code             String
+  location_coordinates Json        // { latitude: number, longitude: number }
+  status               StoreStatus @default(PENDING_APPROVAL)
+  moderator_user_id    String?
+  created_at           DateTime    @default(now())
+  approved_at          DateTime?
+
+  // Relations
+  moderator            User?       @relation("StoreModerator", fields: [moderator_user_id], references: [id])
+  tickets              Ticket[]
+  register_users       User[]      @relation("StoreRegister")
+
+  @@map("stores")
+}
+
+model ServiceProvider {
+  id                           String                @id @default(cuid())
+  company_name                 String
+  primary_location_address     String
+  primary_location_coordinates Json                  // { latitude: number, longitude: number }
+  unique_company_id            String                @unique
+  skills                       String[]
+  capacity_per_day             Int                   @default(5)
+  current_load                 Int                   @default(0)
+  status                       ServiceProviderStatus @default(PENDING_APPROVAL)
+  approved_by_moderator_id     String?
+  created_at                   DateTime              @default(now())
+  approved_at                  DateTime?
+
+  // Relations
+  approved_by                  User?                 @relation("ServiceProviderApprover", fields: [approved_by_moderator_id], references: [id])
+  ticket_assignments           TicketAssignment[]
+  assigned_tickets             Ticket[]              @relation("AssignedProvider")
+  users                        User[]                @relation("ServiceProviderUser")
+
+  @@map("service_providers")
+}
+
+model Ticket {
+  id                            String             @id @default(cuid())
+  store_id                      String
+  reporter_user_id              String
+  description                   String
+  qr_asset_id                   String?
+  ai_classification_category    String
+  ai_classification_subcategory String
+  ai_priority                   TicketPriority
+  location_in_store             String
+  sla_deadline                  DateTime
+  status                        TicketStatus       @default(OPEN)
+  assigned_provider_id          String?
+  created_at                    DateTime           @default(now())
+  updated_at                    DateTime           @updatedAt
+  resolved_at                   DateTime?
+
+  // Relations
+  store                         Store              @relation(fields: [store_id], references: [id])
+  reporter                      User               @relation("TicketReporter", fields: [reporter_user_id], references: [id])
+  assigned_provider             ServiceProvider?   @relation("AssignedProvider", fields: [assigned_provider_id], references: [id])
+  assignments                   TicketAssignment[]
+  escalations                   Escalation[]
+  remarks                       Remark[]
+
+  @@map("tickets")
+}
+
+model TicketAssignment {
+  id                   String           @id @default(cuid())
+  ticket_id            String
+  service_provider_id  String
+  status               AssignmentStatus @default(PROPOSED)
+  routing_score        Float?
+  routing_reasoning    String?
+  proposed_at          DateTime         @default(now())
+  accepted_at          DateTime?
+  rejected_at          DateTime?
+  rejection_reason     String?
+  accepted_emp_id      String?
+  accepted_phone_number String?
+
+  // Relations
+  ticket               Ticket          @relation(fields: [ticket_id], references: [id])
+  service_provider     ServiceProvider @relation(fields: [service_provider_id], references: [id])
+
+  @@map("ticket_assignments")
+}
+
+model Escalation {
+  id              String         @id @default(cuid())
+  ticket_id       String
+  type            EscalationType
+  reason          String
+  escalated_to_id String?
+  created_at      DateTime       @default(now())
+  resolved_at     DateTime?
+
+  // Relations
+  ticket          Ticket         @relation(fields: [ticket_id], references: [id])
+  escalated_to    User?          @relation("EscalatedTo", fields: [escalated_to_id], references: [id])
+
+  @@map("escalations")
+}
+
+model Remark {
+  id         String   @id @default(cuid())
+  ticket_id  String
+  user_id    String
+  content    String
+  created_at DateTime @default(now())
+
+  // Relations
+  ticket     Ticket   @relation(fields: [ticket_id], references: [id])
+  user       User     @relation(fields: [user_id], references: [id])
+
+  @@map("remarks")
+}
