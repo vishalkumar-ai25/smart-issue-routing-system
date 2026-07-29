@@ -1,6 +1,145 @@
-/**
- * AI Orchestrator
- * TODO: Phase 4 - Wire all agents into a stateful LangGraph pipeline
- * Pipeline: Classification → SLA Calculation → DB Insert → Availability → Routing → Assignment
- */
-export {};
+// lib/ai/orchestrator.ts
+// =============================================================================
+// AI MULTI-AGENT ORCHESTRATOR
+// =============================================================================
+// Coordinates the autonomous multi-agent pipeline:
+// Classification Agent → SLA Engine → Availability Agent → Routing Agent → Assignment
+// =============================================================================
+
+import { classificationAgent } from './agents/classification-agent';
+import { availabilityAgent } from './agents/availability-agent';
+import { routingAgent } from './agents/routing-agent';
+import { escalationAgent } from './agents/escalation-agent';
+import { prisma } from '@/lib/prisma';
+import { TicketPriority, TicketStatus, AssignmentStatus } from '@prisma/client';
+
+export class AIOrchestrator {
+  /**
+   * Processes a raw maintenance issue report through the full AI Multi-Agent Pipeline.
+   */
+  async processNewTicket(ticketData: {
+    description: string;
+    store_id: string;
+    reporter_user_id: string;
+    location_in_store: string;
+    qr_asset_id?: string;
+  }) {
+    try {
+      console.log('🤖 [AI Orchestrator] Starting processing for new issue report...');
+
+      // STEP 1: Classify Issue Description
+      console.log('  1️⃣ Running Classification Agent...');
+      const classification = await classificationAgent.classify(ticketData.description);
+      console.log(`     Category: ${classification.category} | Subcategory: ${classification.subcategory} | Priority: ${classification.priority}`);
+
+      // STEP 2: Calculate SLA Deadline
+      console.log('  2️⃣ Calculating SLA Deadline...');
+      const slaDeadline = escalationAgent.calculateSLADeadline(classification.priority);
+      console.log(`     SLA Deadline: ${slaDeadline.toISOString()}`);
+
+      // STEP 3: Create Ticket Record in Database
+      console.log('  3️⃣ Persisting Ticket to PostgreSQL...');
+      const ticket = await prisma.ticket.create({
+        data: {
+          store_id: ticketData.store_id,
+          reporter_user_id: ticketData.reporter_user_id,
+          description: ticketData.description,
+          qr_asset_id: ticketData.qr_asset_id,
+          location_in_store: ticketData.location_in_store,
+          ai_classification_category: classification.category,
+          ai_classification_subcategory: classification.subcategory,
+          ai_priority: classification.priority,
+          sla_deadline: slaDeadline,
+          status: TicketStatus.OPEN,
+        },
+        include: {
+          store: true,
+        },
+      });
+
+      // STEP 4: Query Available Service Providers
+      console.log('  4️⃣ Running Availability Agent...');
+      const storeLocation = ticket.store.location_coordinates as { latitude: number; longitude: number };
+      const requiredSkills = availabilityAgent.getRequiredSkills(
+        classification.category,
+        classification.subcategory
+      );
+
+      const availableCandidates = await availabilityAgent.getAvailableProviders(
+        requiredSkills,
+        storeLocation
+      );
+
+      if (availableCandidates.length === 0) {
+        console.log('  ⚠️ No candidate providers currently available.');
+        return {
+          ticket,
+          classification,
+          assigned: false,
+          reason: 'No available providers found with remaining capacity.',
+        };
+      }
+
+      // STEP 5: Route & Score Candidate Providers
+      console.log('  5️⃣ Running Routing Agent (Geospatial & Skill Scoring)...');
+      const routing = await routingAgent.routeTicket(
+        ticket.id,
+        classification.category,
+        classification.subcategory,
+        classification.priority,
+        storeLocation,
+        availableCandidates
+      );
+
+      // STEP 6: Execute Atomic Assignment Transaction
+      console.log('  6️⃣ Finalizing Assignment Transaction...');
+      const assignmentResult = await prisma.$transaction(async (tx) => {
+        // Create Assignment Proposal record
+        const assignment = await tx.ticketAssignment.create({
+          data: {
+            ticket_id: ticket.id,
+            service_provider_id: routing.providerId,
+            status: AssignmentStatus.PROPOSED,
+            routing_score: routing.score,
+            routing_reasoning: routing.reasoning,
+          },
+        });
+
+        // Update ticket assigned provider & status
+        const updatedTicket = await tx.ticket.update({
+          where: { id: ticket.id },
+          data: {
+            assigned_provider_id: routing.providerId,
+            status: TicketStatus.ASSIGNED,
+          },
+        });
+
+        // Increment provider active load
+        await tx.serviceProvider.update({
+          where: { id: routing.providerId },
+          data: {
+            current_load: { increment: 1 },
+          },
+        });
+
+        return { assignment, updatedTicket };
+      });
+
+      console.log(`  ✅ Ticket successfully routed to ${routing.companyName} (Score: ${(routing.score * 100).toFixed(1)}/100)`);
+
+      return {
+        ticket: assignmentResult.updatedTicket,
+        classification,
+        assigned: true,
+        assignedProvider: routing.companyName,
+        routingScore: routing.score,
+        reasoning: routing.reasoning,
+      };
+    } catch (error) {
+      console.error('❌ [AI Orchestrator] Error processing ticket:', error);
+      throw error;
+    }
+  }
+}
+
+export const aiOrchestrator = new AIOrchestrator();

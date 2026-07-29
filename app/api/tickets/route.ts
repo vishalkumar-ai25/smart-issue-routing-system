@@ -1,29 +1,24 @@
 // app/api/tickets/route.ts
 // =============================================================================
-// TICKETS API ROUTE (POST / GET)
-// =============================================================================
-// Handles ticket creation and role-filtered ticket listing.
-// Enforces RBAC session security using NextAuth.
+// TICKETS API ROUTE (POST / GET) WITH AI ORCHESTRATION
 // =============================================================================
 
 import { NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
-import { TicketPriority, TicketStatus, UserRole } from '@prisma/client';
+import { TicketStatus, UserRole } from '@prisma/client';
 import { z } from 'zod';
+import { aiOrchestrator } from '@/lib/ai/orchestrator';
 
-// Zod validation schema for creating a ticket
 const createTicketSchema = z.object({
   description: z.string().min(5, 'Description must be at least 5 characters'),
   location_in_store: z.string().min(2, 'Location in store is required'),
   qr_asset_id: z.string().optional(),
-  store_id: z.string().optional(), // Optional if store register user (derived from session)
+  store_id: z.string().optional(),
 });
 
-// =============================================================================
 // GET /api/tickets — List Tickets (Role Filtered)
-// =============================================================================
 export async function GET(req: Request) {
   try {
     const session = await getServerSession(authOptions);
@@ -36,10 +31,6 @@ export async function GET(req: Request) {
     const { searchParams } = new URL(req.url);
     const statusFilter = searchParams.get('status') as TicketStatus | null;
 
-    // Build role-based filter clause
-    // - STORE_REGISTER: Can ONLY see tickets reported for their assigned store
-    // - SERVICE_PROVIDER_USER: Can ONLY see tickets assigned to their provider
-    // - ADMIN / MODERATOR: Can see all tickets
     let whereClause: any = {};
 
     if (statusFilter) {
@@ -76,9 +67,7 @@ export async function GET(req: Request) {
   }
 }
 
-// =============================================================================
-// POST /api/tickets — Create Ticket
-// =============================================================================
+// POST /api/tickets — Process ticket via AI Orchestrator
 export async function POST(req: Request) {
   try {
     const session = await getServerSession(authOptions);
@@ -90,10 +79,8 @@ export async function POST(req: Request) {
     const body = await req.json();
     const validatedData = createTicketSchema.parse(body);
 
-    // Determine target store_id
     let targetStoreId = session.user.associated_store_id;
 
-    // Admins or Moderators can explicitly pass a store_id in the body
     if (session.user.role === UserRole.ADMIN || session.user.role === UserRole.MODERATOR) {
       if (validatedData.store_id) {
         targetStoreId = validatedData.store_id;
@@ -107,36 +94,21 @@ export async function POST(req: Request) {
       );
     }
 
-    // Default fallback values before AI Classification runs in Phase 4
-    // Calculate initial default SLA (24 hours)
-    const slaDeadline = new Date();
-    slaDeadline.setHours(slaDeadline.getHours() + 24);
-
-    const ticket = await prisma.ticket.create({
-      data: {
-        store_id: targetStoreId,
-        reporter_user_id: session.user.id,
-        description: validatedData.description,
-        location_in_store: validatedData.location_in_store,
-        qr_asset_id: validatedData.qr_asset_id,
-        ai_classification_category: 'Pending_AI',
-        ai_classification_subcategory: 'Pending_AI',
-        ai_priority: TicketPriority.MEDIUM,
-        sla_deadline: slaDeadline,
-        status: TicketStatus.OPEN,
-      },
-      include: {
-        store: true,
-        reporter: { select: { username: true, email: true } },
-      },
+    // Trigger AI Orchestrator Pipeline
+    const result = await aiOrchestrator.processNewTicket({
+      description: validatedData.description,
+      location_in_store: validatedData.location_in_store,
+      qr_asset_id: validatedData.qr_asset_id,
+      reporter_user_id: session.user.id,
+      store_id: targetStoreId,
     });
 
-    return NextResponse.json({ ticket }, { status: 201 });
+    return NextResponse.json(result, { status: 201 });
   } catch (error) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: error.errors[0].message }, { status: 400 });
     }
     console.error('Error creating ticket:', error);
-    return NextResponse.json({ error: 'Failed to create ticket' }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to process ticket via AI Orchestrator' }, { status: 500 });
   }
 }
