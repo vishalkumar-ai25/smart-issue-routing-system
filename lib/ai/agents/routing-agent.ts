@@ -15,6 +15,7 @@ export interface RoutingResult {
   score: number;
   distanceKm: number;
   reasoning: string;
+  capacityPerDay: number;
 }
 
 export class RoutingAgent {
@@ -49,18 +50,14 @@ export class RoutingAgent {
   }
 
   /**
-   * Evaluates candidate providers and ranks them using multi-factor weighted scoring.
+   * Evaluates candidate providers and ranks ALL of them using multi-factor weighted scoring.
    */
-  async routeTicket(
-    ticketId: string,
-    category: string,
-    subcategory: string,
-    priority: TicketPriority,
+  rankCandidates(
     storeLocation: { latitude: number; longitude: number },
     candidates: ProviderCandidate[]
-  ): Promise<RoutingResult> {
+  ): RoutingResult[] {
     if (candidates.length === 0) {
-      throw new Error('No candidate providers available for routing');
+      return [];
     }
 
     const scoredCandidates = candidates.map((candidate) => {
@@ -73,48 +70,57 @@ export class RoutingAgent {
       );
 
       // Normalize distance score (0 to 1 scale, where closer distance = higher score)
-      // 0 km = 1.0 score, 100 km+ = 0.0 score
       const distanceScore = Math.max(0, 1 - distanceKm / 100);
 
       // 2. Calculate Remaining Capacity Score
       const capacityScore = 1 - candidate.current_load / candidate.capacity_per_day;
 
-      // 3. Multi-Factor Weighted Overall Score
-      // Weights: Skill Match (40%), Proximity (40%), Capacity (20%)
+      // 3. Multi-Factor Weighted Overall Score (40% skills, 40% distance, 20% capacity)
       const overallScore =
         0.4 * candidate.skillMatchScore +
         0.4 * distanceScore +
         0.2 * capacityScore;
 
+      const reasoning = `Selected ${candidate.company_name} with score ${(
+        overallScore * 100
+      ).toFixed(1)}/100 (Skill Match: ${(
+        candidate.skillMatchScore * 100
+      ).toFixed(0)}%, Distance: ${distanceKm.toFixed(1)} km, Current Load: ${
+        candidate.current_load
+      }/${candidate.capacity_per_day}).`;
+
       return {
-        candidate,
+        providerId: candidate.id,
+        companyName: candidate.company_name,
+        score: overallScore,
         distanceKm,
-        overallScore,
-        distanceScore,
-        capacityScore,
+        reasoning,
+        capacityPerDay: candidate.capacity_per_day,
       };
     });
 
     // Sort by overall score descending
-    scoredCandidates.sort((a, b) => b.overallScore - a.overallScore);
+    scoredCandidates.sort((a, b) => b.score - a.score);
 
-    const winner = scoredCandidates[0];
+    return scoredCandidates;
+  }
 
-    const reasoning = `Selected ${winner.candidate.company_name} with score ${(
-      winner.overallScore * 100
-    ).toFixed(1)}/100 (Skill Match: ${(
-      winner.candidate.skillMatchScore * 100
-    ).toFixed(0)}%, Distance: ${winner.distanceKm.toFixed(1)} km, Current Load: ${
-      winner.candidate.current_load
-    }/${winner.candidate.capacity_per_day}).`;
-
-    return {
-      providerId: winner.candidate.id,
-      companyName: winner.candidate.company_name,
-      score: winner.overallScore,
-      distanceKm: winner.distanceKm,
-      reasoning,
-    };
+  /**
+   * Evaluates candidate providers and returns top winner.
+   */
+  async routeTicket(
+    ticketId: string,
+    category: string,
+    subcategory: string,
+    priority: TicketPriority,
+    storeLocation: { latitude: number; longitude: number },
+    candidates: ProviderCandidate[]
+  ): Promise<RoutingResult> {
+    const ranked = this.rankCandidates(storeLocation, candidates);
+    if (ranked.length === 0) {
+      throw new Error('No candidate providers available for routing');
+    }
+    return ranked[0];
   }
 }
 
